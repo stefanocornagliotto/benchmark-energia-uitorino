@@ -811,9 +811,12 @@ LABEL_TOP5_GAS = f"Top {TOP_N_GENERALE} Offerte attive sul Mercato (GAS)"
 def bar_confronto_v2(val_conv, val_merc, color_conv, color_merc, titolo,
                      label_conv, label_merc, unita):
     """Bar chart con legenda IN BASSO, barre piu' larghe, delta evidenziato."""
-    delta = val_merc - val_conv
-    delta_pct = (delta / val_conv * 100) if val_conv else 0
-    color_delta = "#B4495C" if delta > 0 else "#2F855A"
+    # Delta = convenzione − mercato: negativo quando la Convenzione risparmia
+    # rispetto al benchmark di mercato (colore verde), positivo se la
+    # Convenzione costa piu' del mercato (colore rosso).
+    delta = val_conv - val_merc
+    delta_pct = (delta / val_merc * 100) if val_merc else 0
+    color_delta = "#2F855A" if delta < 0 else "#B4495C"
     fig = go.Figure()
     fig.add_trace(go.Bar(
         x=[label_conv], y=[val_conv], name=label_conv,
