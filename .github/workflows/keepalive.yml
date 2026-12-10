@@ -27,7 +27,7 @@ permissions:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 12
     env:
       APP_URL: "https://benchmark-energia-uitorino.streamlit.app/"
     steps:
@@ -70,33 +70,53 @@ jobs:
           fi
 
       # ------------------------------------------------------------------
-      # STEP 2 — Fallback Playwright (solo se step 1 NON ha ottenuto 200)
+      # STEP 2 — Apri SEMPRE la pagina con un browser vero (Playwright).
+      # Il curl dello step 1 non basta: Streamlit Cloud risponde con un
+      # redirect anche quando l'app dorme. Se compare la schermata "Zzzz"
+      # clicco il pulsante "Yes, get this app back up!" (autoclick) e attendo
+      # che l'app sia davvero in esecuzione (l'app vive in un iframe).
       # ------------------------------------------------------------------
-      - name: Step 2 (fallback) — apri la pagina con Playwright
-        if: steps.step1.outputs.got_200 != 'yes'
+      - name: Step 2 — apri la pagina con Playwright e risveglia se dorme
         run: |
-          echo "Fallback headless browser (Playwright)"
           python -m pip install --quiet playwright
           python -m playwright install --with-deps chromium
           python - <<'PY'
-          import os, sys, time
+          import os, sys
           from playwright.sync_api import sync_playwright
           url = os.environ["APP_URL"]
+
+          def app_attiva(page):
+              for f in page.frames:
+                  try:
+                      if f.locator('[data-testid="stAppViewContainer"]').count():
+                          return True
+                  except Exception:
+                      pass
+              return False
+
+          ok = False
           with sync_playwright() as p:
               browser = p.chromium.launch()
-              ctx = browser.new_context()
-              page = ctx.new_page()
+              page = browser.new_page()
               try:
                   page.goto(url, timeout=90_000, wait_until="load")
-                  # Cerco un elemento tipico di Streamlit; se compare, l'app runtime e' up.
-                  try:
-                      page.wait_for_selector('[data-testid="stAppViewContainer"]', timeout=60_000)
-                      print("App runtime attiva (elemento stAppViewContainer visibile)")
-                  except Exception:
-                      print("Elemento stAppViewContainer non trovato entro 60s (l'app potrebbe essersi svegliata comunque)")
-                  # Piccolo idle per far girare il runtime
-                  time.sleep(8)
+                  page.wait_for_timeout(8_000)
+                  btn = page.get_by_role("button", name="get this app back up")
+                  if btn.count():
+                      print("App addormentata: clicco il pulsante di risveglio")
+                      btn.first.click()
+                  for i in range(30):          # fino a 5 minuti
+                      if app_attiva(page):
+                          ok = True
+                          print(f"App attiva dopo ~{8 + i * 10}s")
+                          break
+                      page.wait_for_timeout(10_000)
+                  if ok:
+                      page.wait_for_timeout(8_000)   # lascio girare il runtime
+                  else:
+                      print("App NON attiva dopo 5 minuti. Testo pagina:")
+                      print(page.inner_text("body")[:300])
               finally:
                   browser.close()
-          print("Fallback Playwright terminato.")
+          sys.exit(0 if ok else 1)
           PY
