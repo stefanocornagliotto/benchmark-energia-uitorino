@@ -418,7 +418,13 @@ def aggrega_mesi(D_in):
     new_conf = []
     for (comm, tip), recs in by_tip.items():
         cons = [float(r["consumo_mese"]) for r in recs]
-        mp_avg = _wa([float(r["materia_prima_conv"]) for r in recs], cons)
+        # I mesi senza consumi della tipologia (es. Acqua Calda in estate) hanno
+        # prezzo non calcolabile (NaN) e peso zero: vanno esclusi dalla media.
+        _mp_ok = [(float(r["materia_prima_conv"]), c) for r, c in zip(recs, cons)
+                  if r["materia_prima_conv"] is not None
+                  and float(r["materia_prima_conv"]) == float(r["materia_prima_conv"])]
+        mp_avg = (_wa([v for v, _ in _mp_ok], [c for _, c in _mp_ok])
+                  if _mp_ok else float("nan"))
         merc_avg = _wa([float(r["benchmark_mercato"]) for r in recs], cons)
         n_avg = round(sum(int(r["n_utenze"]) for r in recs) / len(recs))
         new_conf.append({
@@ -661,9 +667,19 @@ def _bench_periodo(commodity: str, tipologia=None, top_n: int = 10) -> float:
             continue
         cons_mese = sum(float(r["consumo_mese"]) for r in recs)
         n_ut = sum(int(r["n_utenze"]) for r in recs)
-        if cons_mese <= 0 or n_ut <= 0:
+        if n_ut <= 0:
             continue
-        cons_singolo = cons_mese / n_ut
+        if cons_mese <= 0:
+            # Mese senza consumi (es. Acqua Calda in estate). Con Opt.4 il
+            # prezzo dell'offerta non dipende dal consumo del mese (quota
+            # fissa ripartita sul consumo annuo), quindi nel singolo mese il
+            # benchmark si calcola comunque. Nell'aggregato il mese ha peso
+            # zero e viene saltato.
+            if _is_aggregato or not cons_singolo_annuo_gas:
+                continue
+            cons_singolo = cons_singolo_annuo_gas / 12.0
+        else:
+            cons_singolo = cons_mese / n_ut
         if commodity == "ELE":
             if tipologia is None:
                 base = float(meta_m.get("PUN_TOT_eur_kWh")
@@ -883,7 +899,7 @@ def _auto_yrange(y_conv, y_merc, floor=0, step=5, pad=0.12):
     """Range Y con floor fisso (100 €/MWh per ELE, 20 c€/Smc per GAS) e top
     calcolato dinamicamente sui valori del mese visualizzato, lasciando un
     margine in alto per non far uscire le etichette numeriche dal frame."""
-    vals = [v for v in (list(y_conv) + list(y_merc)) if v is not None]
+    vals = [v for v in (list(y_conv) + list(y_merc)) if v is not None and v == v]
     if not vals:
         return None
     vmax = max(vals)
@@ -1087,6 +1103,18 @@ df_gas = df_conf[df_conf["commodity"] == "GAS"].copy()
 df_gas["_order"] = df_gas["tipologia"].apply(
     lambda t: ORDINE_GAS.index(t) if t in ORDINE_GAS else 99)
 df_gas = df_gas.sort_values("_order").reset_index(drop=True)
+# Tipologie senza consumi della Convenzione nel mese (es. Acqua Calda in
+# estate): la quota fissa è comunque fatturata, quindi restano a grafico con
+# prezzo variabile medio della Convenzione nel mese + fisso annualizzato
+# (flag mp_var_stimata nel data.json). Si escludono solo se il prezzo non è
+# proprio calcolabile.
+_gas_senza_dati = df_gas.loc[df_gas["materia_prima_conv"].isna(), "tipologia"].tolist()
+df_gas = df_gas[df_gas["materia_prima_conv"].notna()].reset_index(drop=True)
+if "mp_var_stimata" in df_gas.columns:
+    _gas_stimate = df_gas.loc[df_gas["mp_var_stimata"].fillna(False).astype(bool),
+                              "tipologia"].tolist()
+else:
+    _gas_stimate = []
 
 
 def _recompute_bench_gas(row):
@@ -1107,7 +1135,119 @@ st.plotly_chart(
                yrange=_auto_yrange(_y_c_gas, _y_m_gas, floor=30, step=2)),
     use_container_width=True, config=CHART_CONFIG_NO_TOUCH,
 )
+if _gas_stimate:
+    st.caption(
+        f"{', '.join(_gas_stimate)}: nessun consumo della Convenzione nel mese. "
+        "Il prezzo riportato è la componente variabile media della Convenzione "
+        "nel mese più la quota fissa annualizzata della tipologia, che viene "
+        "fatturata anche in assenza di consumi."
+    )
+if _gas_senza_dati:
+    st.caption(
+        "Tipologie non rappresentate perché senza consumi della Convenzione "
+        f"nel periodo selezionato: {', '.join(_gas_senza_dati)}."
+    )
 
+
+# ------------------------------------------------------------------
+# BIBLIOGRAFIA: tutti i link a fornitori, offerte, portali
+# ------------------------------------------------------------------
+# ------------------------------------------------------------------
+# CONVENZIONI IN ESSERE — schede + download news in PDF
+# ------------------------------------------------------------------
+st.header("📰 Le Convenzioni in essere")
+
+st.markdown(
+    """
+<div class="desc-box">
+Le Convenzioni <b>MMPOWER</b> (per l'energia elettrica) e <b>MMGAS</b> (per il
+gas) sono contratti <b>biennali di fornitura a prezzo variabile</b>,
+rispettivamente indicizzati al <b>PUN</b> e al <b>PSV</b>, riservati esclusivamente
+alle aziende associate all'Unione Industriali Torino. Si tratta di <b>contratti a
+tempo determinato senza tacito rinnovo</b>, sono <b>tuttora attivi ed è possibile
+aderirvi</b>. In prossimità della scadenza l'Area Gas &amp; Power Acquisti e Regolazione proporrà, sempre
+per le aziende associate e con priorità alle aziende già convenzionate, una nuova
+convenzione per il biennio successivo selezionata tramite gara tra i principali
+fornitori del mercato.
+</div>
+""",
+    unsafe_allow_html=True,
+)
+
+cN1, cN2 = st.columns(2)
+
+# ---------- MMPOWER ----------
+with cN1:
+    st.markdown(
+        """
+<div style="border:1px solid #6BAED6; border-radius:12px; padding:1rem 1.2rem;
+            background:linear-gradient(180deg,#FFFFFF,#F0F7FC);
+            min-height:280px; display:flex; flex-direction:column;">
+<h4 style="color:#2C5784; margin-top:0;">⚡ Convenzione MMPOWER 2026-2027</h4>
+<p style="color:#6B7280; margin:.2rem 0 1rem 0; font-size:.9rem;">
+Fornitore: <b>Iren Mercato S.p.A.</b></p>
+
+<ul style="font-size:.95rem; line-height:1.5; flex:1;">
+<li><b>Soglia consumo</b>: <b>3.000.000 kWh/anno</b> per singola utenza</li>
+<li><b>Periodo di fornitura</b>: <b>fino al 31/12/2027</b></li>
+<li><b>Opzione 100% energia verde</b> (su richiesta del singolo cliente)</li>
+</ul>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+# ---------- MMGAS ----------
+with cN2:
+    st.markdown(
+        """
+<div style="border:1px solid #F0A35E; border-radius:12px; padding:1rem 1.2rem;
+            background:linear-gradient(180deg,#FFFFFF,#FCF5EE);
+            min-height:280px; display:flex; flex-direction:column;">
+<h4 style="color:#B4495C; margin-top:0;">🔥 Convenzione MMGAS 2025/26 — 2026/27</h4>
+<p style="color:#6B7280; margin:.2rem 0 1rem 0; font-size:.9rem;">
+Fornitore: <b>Eni Plenitude S.p.A.</b></p>
+
+<ul style="font-size:.95rem; line-height:1.5; flex:1;">
+<li><b>Soglia consumo</b>: <b>200.000 Smc/anno</b> per singolo cliente</li>
+<li><b>Periodo di fornitura</b>: <b>fino al 30/09/2027</b></li>
+<li><b>Opzione 100% CO₂ compensata</b> (su richiesta del singolo cliente)</li>
+</ul>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+# News unica per entrambe le Convenzioni + rimando alla pagina dell'Area Gas & Power
+st.markdown("<div style='height:.8rem'></div>", unsafe_allow_html=True)
+_cB1, _cB2 = st.columns(2)
+with _cB1:
+    st.link_button(
+        label="📰 Vai alla news completa sulle Convenzioni MMPOWER e MMGAS",
+        url="https://www.ui.torino.it/news/energia-elettrica-e-gas-le-convenzioni-mmpower-e-mmgas",
+        type="primary",
+        use_container_width=True,
+    )
+with _cB2:
+    st.link_button(
+        label="🌐 Tutte le news dell'Area Gas & Power sul nostro sito",
+        url="https://www.ui.torino.it/gas-e-power",
+        use_container_width=True,
+    )
+
+# Banner contatti DOPO i pulsanti di download
+st.markdown(
+    """
+<p style="text-align:center; margin: 1.2rem 0 .6rem 0; padding:.8rem;
+background:#F8FAFC; border-radius:8px; border:1px solid #E5E7EB;">
+✉️ <b>Per informazioni o adesione alle Convenzioni, o per analisi e
+confronti sulle offerte di mercato attive</b>:
+<a href="mailto:s.cornagliotto@ui.torino.it">s.cornagliotto@ui.torino.it</a>
+&nbsp;·&nbsp; ☎ 011 5718278
+</p>
+""",
+    unsafe_allow_html=True,
+)
 
 # ------------------------------------------------------------------
 # METODOLOGIA + BIBLIOGRAFIA
@@ -1227,112 +1367,6 @@ elettrica e <b>{n_off_gas}</b> per il gas.</li>
 </ol>
 
 </div>
-""",
-    unsafe_allow_html=True,
-)
-
-
-# ------------------------------------------------------------------
-# BIBLIOGRAFIA: tutti i link a fornitori, offerte, portali
-# ------------------------------------------------------------------
-# ------------------------------------------------------------------
-# CONVENZIONI IN ESSERE — schede + download news in PDF
-# ------------------------------------------------------------------
-st.header("📰 Le Convenzioni in essere")
-
-st.markdown(
-    """
-<div class="desc-box">
-Le Convenzioni <b>MMPOWER</b> (per l'energia elettrica) e <b>MMGAS</b> (per il
-gas) sono contratti <b>biennali di fornitura a prezzo variabile</b>,
-rispettivamente indicizzati al <b>PUN</b> e al <b>PSV</b>, riservati esclusivamente
-alle aziende associate all'Unione Industriali Torino. Si tratta di <b>contratti a
-tempo determinato senza tacito rinnovo</b>, sono <b>tuttora attivi ed è possibile
-aderirvi</b>. In prossimità della scadenza l'Area Gas &amp; Power Acquisti e Regolazione proporrà, sempre
-per le aziende associate e con priorità alle aziende già convenzionate, una nuova
-convenzione per il biennio successivo selezionata tramite gara tra i principali
-fornitori del mercato.
-</div>
-""",
-    unsafe_allow_html=True,
-)
-
-cN1, cN2 = st.columns(2)
-
-# ---------- MMPOWER ----------
-with cN1:
-    st.markdown(
-        """
-<div style="border:1px solid #6BAED6; border-radius:12px; padding:1rem 1.2rem;
-            background:linear-gradient(180deg,#FFFFFF,#F0F7FC);
-            min-height:280px; display:flex; flex-direction:column;">
-<h4 style="color:#2C5784; margin-top:0;">⚡ Convenzione MMPOWER 2026-2027</h4>
-<p style="color:#6B7280; margin:.2rem 0 1rem 0; font-size:.9rem;">
-Fornitore: <b>Iren Mercato S.p.A.</b></p>
-
-<ul style="font-size:.95rem; line-height:1.5; flex:1;">
-<li><b>Soglia consumo</b>: <b>3.000.000 kWh/anno</b> per singola utenza</li>
-<li><b>Periodo di fornitura</b>: <b>fino al 31/12/2027</b></li>
-<li><b>Opzione 100% energia verde</b> (su richiesta del singolo cliente)</li>
-</ul>
-</div>
-""",
-        unsafe_allow_html=True,
-    )
-    st.link_button(
-        label="📰 Vai alla news completa MMPOWER *",
-        url="https://www.ui.torino.it/news/prezzi-energia-elettrica-2026-2027-nuova-convenzione-mmpower-con-iren-mercato-spa",
-        type="primary",
-    )
-
-# ---------- MMGAS ----------
-with cN2:
-    st.markdown(
-        """
-<div style="border:1px solid #F0A35E; border-radius:12px; padding:1rem 1.2rem;
-            background:linear-gradient(180deg,#FFFFFF,#FCF5EE);
-            min-height:280px; display:flex; flex-direction:column;">
-<h4 style="color:#B4495C; margin-top:0;">🔥 Convenzione MMGAS 2025/26 — 2026/27</h4>
-<p style="color:#6B7280; margin:.2rem 0 1rem 0; font-size:.9rem;">
-Fornitore: <b>Eni Plenitude S.p.A.</b></p>
-
-<ul style="font-size:.95rem; line-height:1.5; flex:1;">
-<li><b>Soglia consumo</b>: <b>200.000 Smc/anno</b> per singolo cliente</li>
-<li><b>Periodo di fornitura</b>: <b>fino al 30/09/2027</b></li>
-<li><b>Opzione 100% CO₂ compensata</b> (su richiesta del singolo cliente)</li>
-</ul>
-</div>
-""",
-        unsafe_allow_html=True,
-    )
-    st.link_button(
-        label="📰 Vai alla news completa MMGAS *",
-        url="https://www.ui.torino.it/news/gas-nuova-convenzione-biennale-unione-eni-plenitude-anni-termici-20252026-e-20262027",
-        type="primary",
-    )
-
-# Banner contatti DOPO i pulsanti di download
-st.markdown(
-    """
-<p style="text-align:center; margin: 1.2rem 0 .6rem 0; padding:.8rem;
-background:#F8FAFC; border-radius:8px; border:1px solid #E5E7EB;">
-✉️ <b>Per informazioni o adesione alle Convenzioni, o per analisi e
-confronti sulle offerte di mercato attive</b>:
-<a href="mailto:s.cornagliotto@ui.torino.it">s.cornagliotto@ui.torino.it</a>
-&nbsp;·&nbsp; ☎ 011 5718278
-</p>
-""",
-    unsafe_allow_html=True,
-)
-
-# Nota con asterisco SUBITO dopo il banner contatti
-st.markdown(
-    """
-<p style="color:#6B7280; font-size:.88rem; font-style:italic; margin-top:.6rem;">
-* la scadenza di adesione indicata nelle news ufficiali si riferiva al solo avvio
-della fornitura nel primo mese del biennio. È possibile aderire con avvio della
-fornitura alla prima data utile prevista in accordo col fornitore.
-</p>
 """,
     unsafe_allow_html=True,
 )
